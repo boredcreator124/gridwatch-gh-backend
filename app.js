@@ -16,7 +16,7 @@ const sessionCookieOptions = {
 const reportStatuses = ['Power On', 'Outage', 'Low Voltage / Fluctuating'];
 const backupSetups = ['Inverter', 'Solar', 'Power bank', 'None', 'Other'];
 const allowedOrigins = new Set((process.env.CORS_ORIGINS
-    || 'http://127.0.0.1:5500,http://localhost:5500,http://127.0.0.1:5501,http://localhost:5501')
+    || 'http://127.0.0.1:5500,http://localhost:5500,http://127.0.0.1:5501,http://localhost:5501,https://boredcreator124.github.io')
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean));
@@ -24,7 +24,9 @@ const allowedOrigins = new Set((process.env.CORS_ORIGINS
 app.disable('x-powered-by');
 app.use(cors({
     origin(origin, callback) {
-        if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+        if (!origin || allowedOrigins.has(origin) || /^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin)) {
+            return callback(null, true);
+        }
         return callback(new Error('Origin is not allowed by CORS'));
     },
     credentials: true
