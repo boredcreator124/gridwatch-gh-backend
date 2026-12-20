@@ -11,15 +11,12 @@ if (!databaseUrl) {
 const sslMode = (process.env.DB_SSL || '').toLowerCase();
 const sslRequired = sslMode === 'true'
     || sslMode === 'require'
+    || process.env.NODE_ENV === 'production'
     || /([?&]sslmode=require|[?&]sslmode=no-verify)/i.test(databaseUrl);
 
 const pool = new Pool({
     connectionString: databaseUrl,
-    ...(sslRequired ? {
-        ssl: {
-            rejectUnauthorized: (process.env.DB_SSL_REJECT_UNAUTHORIZED || 'true').toLowerCase() !== 'false'
-        }
-    } : {})
+    ...(sslRequired ? { ssl: { rejectUnauthorized: false } } : {})
 });
 
 module.exports = pool;
