@@ -2,6 +2,7 @@ const express = require("express");
 const bcrypt = require("bcrypt");
 const cors = require("cors");
 const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
 const pool = require("./db");
 
 const app = express();
@@ -64,7 +65,10 @@ function getToken(req) {
 }
 
 function makeToken(user) {
-  return jwt.sign({ sub: String(user.id) }, JWT_SECRET, { expiresIn: "7d" });
+  return jwt.sign({
+    sub: String(user.id),
+    version: Number(user.token_version || 0)
+  }, JWT_SECRET, { expiresIn: "7d" });
 }
 
 function sendUser(res, user, statusCode) {
@@ -91,18 +95,30 @@ function sendUser(res, user, statusCode) {
   });
 }
 
-function authRequired(req, res, next) {
+async function authRequired(req, res, next) {
   var token = getToken(req);
   if (!token || !JWT_SECRET) {
     return res.status(401).json({ error: "Authentication required" });
   }
 
+  var payload;
   try {
-    var payload = jwt.verify(token, JWT_SECRET);
+    payload = jwt.verify(token, JWT_SECRET);
+  } catch (error) {
+    return res.status(401).json({ error: "Invalid or expired token" });
+  }
+
+  try {
+    var result = await pool.query("SELECT token_version FROM users WHERE id = $1", [payload.sub]);
+    var user = result.rows[0];
+    if (!user || Number(user.token_version) !== Number(payload.version || 0)) {
+      return res.status(401).json({ error: "Invalid or expired token" });
+    }
+
     req.userId = payload.sub;
     next();
   } catch (error) {
-    return res.status(401).json({ error: "Invalid or expired token" });
+    next(error);
   }
 }
 
@@ -112,13 +128,24 @@ function optionalAuth(req, res, next) {
     return next();
   }
 
+  var payload;
   try {
-    var payload = jwt.verify(token, JWT_SECRET);
-    req.userId = payload.sub;
-    next();
+    payload = jwt.verify(token, JWT_SECRET);
   } catch (error) {
     return res.status(401).json({ error: "Invalid or expired token" });
   }
+
+  pool.query("SELECT token_version FROM users WHERE id = $1", [payload.sub])
+    .then(function (result) {
+      var user = result.rows[0];
+      if (!user || Number(user.token_version) !== Number(payload.version || 0)) {
+        return res.status(401).json({ error: "Invalid or expired token" });
+      }
+
+      req.userId = payload.sub;
+      next();
+    })
+    .catch(next);
 }
 
 async function adminOnly(req, res, next) {
@@ -172,7 +199,7 @@ app.post("/api/auth/register", async function (req, res, next) {
 
     var passwordHash = await bcrypt.hash(password, 12);
     var result = await pool.query(
-      "INSERT INTO users (name, username, email, password_hash, area, backup_setup) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, name, username, email, area, backup_setup, role",
+      "INSERT INTO users (name, username, email, password_hash, area, backup_setup) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, name, username, email, area, backup_setup, role, token_version",
       [name, username, email, passwordHash, area, backup]
     );
 
@@ -207,6 +234,139 @@ app.post("/api/auth/login", async function (req, res, next) {
     }
 
     sendUser(res, user, 200);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/auth/password-reset-requests", async function (req, res, next) {
+  try {
+    var email = cleanText(req.body.email).toLowerCase();
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: "Please enter a valid email address." });
+    }
+
+    await pool.query(
+      `INSERT INTO password_reset_requests (user_id)
+       SELECT id FROM users
+       WHERE LOWER(email) = $1
+         AND NOT EXISTS (
+           SELECT 1 FROM password_reset_requests
+           WHERE user_id = users.id
+             AND (status = 'pending'
+               OR (status = 'approved' AND token_expires_at > NOW()))
+         )
+       ON CONFLICT (user_id) WHERE status = 'pending' DO NOTHING`,
+      [email]
+    );
+
+    res.status(202).json({
+      message: "If an account exists for that email, the request has been added for administrator review."
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/auth/password-reset", async function (req, res, next) {
+  var email = cleanText(req.body.email).toLowerCase();
+  var resetToken = cleanText(req.body.token);
+  var newPassword = req.body.newPassword || "";
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+  if (!/^[a-f0-9]{64}$/i.test(resetToken)) {
+    return res.status(400).json({ error: "Reset code is invalid or has expired. Request a new one." });
+  }
+  if (typeof newPassword !== "string" || newPassword.length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters." });
+  }
+
+  var client;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+
+    var tokenHash = crypto.createHash("sha256").update(resetToken).digest("hex");
+    var requestResult = await client.query(
+      `SELECT r.id, r.user_id FROM password_reset_requests r
+       JOIN users u ON u.id = r.user_id
+       WHERE LOWER(u.email) = $1
+         AND r.reset_token_hash = $2
+         AND r.status = 'approved'
+         AND r.token_expires_at > NOW()
+       ORDER BY r.reviewed_at DESC
+       LIMIT 1
+       FOR UPDATE OF r`,
+      [email, tokenHash]
+    );
+    var resetRequest = requestResult.rows[0];
+
+    if (!resetRequest) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Reset code is invalid or has expired. Request a new one." });
+    }
+
+    var passwordHash = await bcrypt.hash(newPassword, 12);
+    await client.query(
+      "UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE id = $2",
+      [passwordHash, resetRequest.user_id]
+    );
+    await client.query(
+      "UPDATE password_reset_requests SET status = 'completed', reset_token_hash = NULL, token_expires_at = NULL WHERE id = $1",
+      [resetRequest.id]
+    );
+    await client.query(
+      `UPDATE password_reset_requests
+       SET status = 'rejected', reset_token_hash = NULL, token_expires_at = NULL
+       WHERE user_id = $1 AND id <> $2 AND status IN ('pending', 'approved')`,
+      [resetRequest.user_id, resetRequest.id]
+    );
+    await client.query("COMMIT");
+
+    res.json({ message: "Password reset successfully. Please log in with your new password." });
+  } catch (error) {
+    if (client) {
+      await client.query("ROLLBACK");
+    }
+    next(error);
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
+app.put("/api/users/me/password", authRequired, async function (req, res, next) {
+  try {
+    var currentPassword = req.body.currentPassword || "";
+    var newPassword = req.body.newPassword || "";
+    if (typeof currentPassword !== "string" || !currentPassword) {
+      return res.status(400).json({ error: "Enter your current password." });
+    }
+    if (typeof newPassword !== "string" || newPassword.length < 8) {
+      return res.status(400).json({ error: "New password must be at least 8 characters." });
+    }
+
+    var result = await pool.query(
+      "SELECT password_hash FROM users WHERE id = $1",
+      [req.userId]
+    );
+    var user = result.rows[0];
+    if (!user || !(await bcrypt.compare(currentPassword, user.password_hash))) {
+      return res.status(401).json({ error: "Current password is incorrect." });
+    }
+
+    var passwordHash = await bcrypt.hash(newPassword, 12);
+    var updated = await pool.query(
+      `UPDATE users SET password_hash = $1, token_version = token_version + 1
+       WHERE id = $2
+       RETURNING id, name, username, email, area, backup_setup, role, token_version`,
+      [passwordHash, req.userId]
+    );
+
+    sendUser(res, updated.rows[0], 200);
   } catch (error) {
     next(error);
   }
@@ -590,6 +750,71 @@ app.delete("/api/reports/:id", authRequired, adminOnly, async function (req, res
       return res.status(404).json({ error: "Report not found" });
     }
     res.json({ message: "Report deleted" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/admin/password-reset-requests", authRequired, adminOnly, async function (req, res, next) {
+  try {
+    var result = await pool.query(
+      `SELECT r.id, u.name, u.username, u.email, r.status,
+              r.created_at AS "createdAt", r.token_expires_at AS "tokenExpiresAt"
+       FROM password_reset_requests r
+       JOIN users u ON u.id = r.user_id
+       WHERE r.status IN ('pending', 'approved')
+       ORDER BY r.created_at DESC
+       LIMIT 50`
+    );
+    res.json(result.rows);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/admin/password-reset-requests/:id/approve", authRequired, adminOnly, async function (req, res, next) {
+  try {
+    var resetToken = crypto.randomBytes(32).toString("hex");
+    var tokenHash = crypto.createHash("sha256").update(resetToken).digest("hex");
+    var result = await pool.query(
+      `UPDATE password_reset_requests
+       SET status = 'approved', reset_token_hash = $1,
+           token_expires_at = NOW() + INTERVAL '15 minutes',
+           reviewed_at = NOW(), reviewed_by = $2
+       WHERE id = $3 AND status = 'pending'
+       RETURNING id, token_expires_at AS "expiresAt"`,
+      [tokenHash, req.userId, req.params.id]
+    );
+
+    if (!result.rows[0]) {
+      return res.status(404).json({ error: "Pending password reset request not found." });
+    }
+
+    res.json({
+      resetToken: resetToken,
+      expiresAt: result.rows[0].expiresAt
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/admin/password-reset-requests/:id/reject", authRequired, adminOnly, async function (req, res, next) {
+  try {
+    var result = await pool.query(
+      `UPDATE password_reset_requests
+       SET status = 'rejected', reset_token_hash = NULL,
+           token_expires_at = NULL, reviewed_at = NOW(), reviewed_by = $1
+       WHERE id = $2 AND status = 'pending'
+       RETURNING id`,
+      [req.userId, req.params.id]
+    );
+
+    if (!result.rows[0]) {
+      return res.status(404).json({ error: "Pending password reset request not found." });
+    }
+
+    res.json({ message: "Password reset request rejected." });
   } catch (error) {
     next(error);
   }
