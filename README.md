@@ -59,6 +59,6 @@ Express + PostgreSQL API for GRIDWATCH GH. It supports account registration/logi
 ## AI Accountability & Attribution Log
 | AI Tool | Task | What I Modified/Verified |
 |---|---|---|
-| GitHub Copilot / ChatGPT (example) | Boilerplate/debugging ideas for Express routes and SQL queries | Reviewed every route, validated inputs/SQL, tested endpoints, and fixed logic/security issues myself. |
+| GitHub Copilot| Boilerplate/debugging ideas for Express routes and SQL queries | Reviewed every route, validated inputs/SQL, tested endpoints, and fixed logic/security issues myself. |
 
 **Reflection (2-3 sentences):** I verified the core flows by running the frontend API tests and backend smoke/HTTP tests against PostgreSQL (register/login, profile update, report post/confirm, tips bookmark, advisory, summary, metrics). I personally fixed deployment/readiness issues such as config-based API URL handling, CORS configuration, and making admin seeding requirements explicit. I reviewed and take responsibility for all submitted code.
