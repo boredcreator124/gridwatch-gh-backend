@@ -24,9 +24,10 @@ const allowedOrigins = new Set((process.env.CORS_ORIGINS
 app.disable('x-powered-by');
 app.use(cors({
     origin(origin, callback) {
-        if (!origin || allowedOrigins.has(origin) || /^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin)) {
-            return callback(null, true);
-        }
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.has(origin)) return callback(null, true);
+        if (/^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin)) return callback(null, true);
+        if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return callback(null, true);
         return callback(new Error('Origin is not allowed by CORS'));
     },
     credentials: true
